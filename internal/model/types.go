@@ -157,6 +157,7 @@ type SnapshotStore interface {
 	PublishGeneration(ctx context.Context, headOID string, ref string, nodes []BaseNode) (generation int64, err error)
 	GetNode(generation int64, path string) (BaseNode, bool)
 	ListChildren(generation int64, parentPath string) ([]BaseNode, error)
+	UpdateSize(generation int64, objectOID string, size int64)
 }
 
 type OverlayStore interface {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -163,7 +164,27 @@ func (fs *ArtifactFuse) StatFS(_ context.Context, op *fuseops.StatFSOp) error {
 	return nil
 }
 
-func (fs *ArtifactFuse) LookUpInode(_ context.Context, op *fuseops.LookUpInodeOp) error {
+// statPath resolves the FUSE attributes for path. It returns the node's mode
+// and type (used by the caller to allocate an inode) alongside the attributes.
+// When a base file's size is unknown -- the common case on a blobless clone --
+// it hydrates the blob to learn the true size so stat() never reports a
+// spurious 0 (which would short-circuit reads and confuse git's stat-cache).
+func (fs *ArtifactFuse) statPath(ctx context.Context, path string) (mode uint32, typ string, attrs fuseops.InodeAttributes, err error) {
+	mode, size, typ, mtime, ctime, sizeState, err := fs.resolver.Getattr(path)
+	if err != nil {
+		return 0, "", fuseops.InodeAttributes{}, err
+	}
+	if typ == "file" && sizeState != "known" {
+		if real, sErr := fs.engine.EnsureSize(ctx, path); sErr != nil {
+			slog.Warn("artifactfs: resolve size failed, reporting indexed size", "path", path, "error", sErr)
+		} else {
+			size = real
+		}
+	}
+	return mode, typ, inodeAttrs(mode, uint64(size), typ, mtime, ctime), nil
+}
+
+func (fs *ArtifactFuse) LookUpInode(ctx context.Context, op *fuseops.LookUpInodeOp) error {
 	parent, err := fs.requireInode(op.Parent, syscall.ENOENT)
 	if err != nil {
 		return err
@@ -182,7 +203,7 @@ func (fs *ArtifactFuse) LookUpInode(_ context.Context, op *fuseops.LookUpInodeOp
 		return nil
 	}
 
-	mode, size, typ, mtime, ctime, err := fs.resolver.Getattr(childPath)
+	mode, typ, attrs, err := fs.statPath(ctx, childPath)
 	if err != nil {
 		if errors.Is(err, iofs.ErrNotExist) {
 			return syscall.ENOENT
@@ -195,12 +216,12 @@ func (fs *ArtifactFuse) LookUpInode(_ context.Context, op *fuseops.LookUpInodeOp
 	fs.mu.Unlock()
 
 	op.Entry.Child = ref.ID
-	op.Entry.Attributes = inodeAttrs(mode, uint64(size), typ, mtime, ctime)
+	op.Entry.Attributes = attrs
 	setChildEntryExpiry(&op.Entry, time.Second)
 	return nil
 }
 
-func (fs *ArtifactFuse) GetInodeAttributes(_ context.Context, op *fuseops.GetInodeAttributesOp) error {
+func (fs *ArtifactFuse) GetInodeAttributes(ctx context.Context, op *fuseops.GetInodeAttributesOp) error {
 	ref, err := fs.requireInode(op.Inode, syscall.ESTALE)
 	if err != nil {
 		return err
@@ -212,11 +233,11 @@ func (fs *ArtifactFuse) GetInodeAttributes(_ context.Context, op *fuseops.GetIno
 		return nil
 	}
 
-	mode, size, typ, mtime, ctime, err := fs.resolver.Getattr(ref.Path)
+	_, _, attrs, err := fs.statPath(ctx, ref.Path)
 	if err != nil {
 		return syscall.ENOENT
 	}
-	op.Attributes = inodeAttrs(mode, uint64(size), typ, mtime, ctime)
+	op.Attributes = attrs
 	op.AttributesExpiration = attrExpiry(time.Second)
 	return nil
 }
@@ -240,11 +261,11 @@ func (fs *ArtifactFuse) SetInodeAttributes(ctx context.Context, op *fuseops.SetI
 			return syscall.EIO
 		}
 	}
-	mode, size, typ, mtime, ctime, err := fs.resolver.Getattr(ref.Path)
+	_, _, attrs, err := fs.statPath(ctx, ref.Path)
 	if err != nil {
 		return syscall.EIO
 	}
-	op.Attributes = inodeAttrs(mode, uint64(size), typ, mtime, ctime)
+	op.Attributes = attrs
 	op.AttributesExpiration = attrExpiry(time.Second)
 	return nil
 }
