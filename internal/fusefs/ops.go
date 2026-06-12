@@ -39,6 +39,39 @@ func (e *Engine) ensureOverlay(ctx context.Context, path string) error {
 	return err
 }
 
+// EnsureSize returns the true byte size of path, hydrating the backing blob on
+// demand when the snapshot indexed it with an unknown size.
+//
+// On a --filter=blob:none clone the server sends no blob content, so
+// cat-file --batch-check reports virtually every blob as "missing" and the
+// indexer records SizeState="unknown"/SizeBytes=0. Reporting 0 to the kernel
+// breaks everything downstream: read(2) is short-circuited at EOF (so `cat`
+// prints nothing and the on-read hydration never fires), and git's stat-cache
+// sees a size mismatch against the index and marks every file modified.
+//
+// Resolving the real size requires fetching the blob -- partial clone has no
+// size-only query for a missing object -- so EnsureSize hydrates it (the
+// content is cached, not wasted: the imminent read reuses it) and backfills the
+// snapshot so subsequent stat() calls are served from metadata.
+func (e *Engine) EnsureSize(ctx context.Context, path string) (int64, error) {
+	n, err := e.Resolver.ResolvePath(path)
+	if err != nil {
+		return 0, err
+	}
+	if n.FromOverlay {
+		return n.Overlay.SizeBytes, nil
+	}
+	if n.Base.SizeState == "known" || n.Base.Type != "file" || n.Base.ObjectOID == "" {
+		return n.Base.SizeBytes, nil
+	}
+	_, size, err := e.Hydrator.EnsureHydrated(ctx, e.Repo, n.Base)
+	if err != nil {
+		return 0, err
+	}
+	e.Resolver.SetKnownSize(n.Base.ObjectOID, size)
+	return size, nil
+}
+
 func (e *Engine) Read(ctx context.Context, path string, off int64, size int) ([]byte, error) {
 	if ov, ok := e.Overlay.Get(path); ok {
 		if ov.IsDeleted() {

@@ -73,16 +73,17 @@ func (r *Resolver) Lookup(parent, name string) (ResolvedNode, error) {
 	return r.ResolvePath(p)
 }
 
-func (r *Resolver) Getattr(path string) (mode uint32, size int64, nodeType string, mtime time.Time, ctime time.Time, err error) {
+func (r *Resolver) Getattr(path string) (mode uint32, size int64, nodeType string, mtime time.Time, ctime time.Time, sizeState string, err error) {
 	n, err := r.ResolvePath(path)
 	if err != nil {
-		return 0, 0, "", time.Time{}, time.Time{}, err
+		return 0, 0, "", time.Time{}, time.Time{}, "", err
 	}
 	if n.FromOverlay {
 		typ := n.Overlay.NodeType()
 		mt := time.Unix(0, n.Overlay.MtimeUnixNs)
 		ct := time.Unix(0, n.Overlay.CtimeUnixNs)
-		return n.Overlay.Mode, n.Overlay.SizeBytes, typ, mt, ct, nil
+		// Overlay entries are materialized locally, so their size is always real.
+		return n.Overlay.Mode, n.Overlay.SizeBytes, typ, mt, ct, "known", nil
 	}
 	mode = normalizeMode(n.Base.Mode, n.Base.Type)
 	// Base files use the HEAD commit timestamp for mtime so tools like
@@ -92,7 +93,17 @@ func (r *Resolver) Getattr(path string) (mode uint32, size int64, nodeType strin
 		ct = r.Generation() // fallback: commit time unavailable
 	}
 	mt := time.Unix(ct, 0)
-	return mode, n.Base.SizeBytes, n.Base.Type, mt, mt, nil
+	return mode, n.Base.SizeBytes, n.Base.Type, mt, mt, n.Base.SizeState, nil
+}
+
+// SetKnownSize backfills a resolved blob size into the snapshot so later stat()
+// calls are served from metadata without re-hydrating. No-op for synthetic
+// nodes that have no backing object.
+func (r *Resolver) SetKnownSize(objectOID string, size int64) {
+	if objectOID == "" {
+		return
+	}
+	r.Snapshot.UpdateSize(r.Generation(), objectOID, size)
 }
 
 // normalizeMode ensures sane permission bits. Git tree entries have mode 040000
